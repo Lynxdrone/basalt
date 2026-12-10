@@ -80,11 +80,13 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
 
     patch_coord = PatchT::pattern2.template cast<float>();
 
-    if (calib.intrinsics.size() > 1) {
+    // Cameras are taken as stereo pairs (0,1), (2,3), ...: keypoints are
+    // detected in the first camera of each pair and matched into the second.
+    for (size_t c = 0; c + 1 < calib.intrinsics.size(); c += 2) {
       Eigen::Matrix4d Ed;
-      Sophus::SE3d T_i_j = calib.T_i_c[0].inverse() * calib.T_i_c[1];
+      Sophus::SE3d T_i_j = calib.T_i_c[c].inverse() * calib.T_i_c[c + 1];
       computeEssential(T_i_j, Ed);
-      E = Ed.cast<Scalar>();
+      E.emplace_back(Ed.cast<Scalar>());
     }
 
     processing_thread.reset(
@@ -109,28 +111,41 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
   }
 
   void processFrame(int64_t curr_t_ns, OpticalFlowInput::Ptr& new_img_vec) {
-    for (const auto& v : new_img_vec->img_data) {
-      if (!v.img.get()) return;
+    // A camera without image in this frame (dropped out, img null) gets no
+    // observations: its tracks end and it gets new points when it is back.
+    // The other cameras go on. A frame without any image is skipped.
+    const size_t num_cams = calib.intrinsics.size();
+    std::vector<bool> valid(num_cams, false);
+    bool any_valid = false;
+    for (size_t i = 0; i < num_cams && i < new_img_vec->img_data.size(); i++) {
+      valid[i] = new_img_vec->img_data[i].img.get() != nullptr;
+      any_valid = any_valid || valid[i];
     }
+    if (!any_valid) return;
 
-    if (t_ns < 0) {
-      t_ns = curr_t_ns;
-
-      transforms.reset(new OpticalFlowResult);
-      transforms->observations.resize(calib.intrinsics.size());
-      transforms->t_ns = t_ns;
-
+    auto build_pyramid = [&]() {
       pyramid.reset(new std::vector<basalt::ManagedImagePyr<uint16_t>>);
-      pyramid->resize(calib.intrinsics.size());
-
-      tbb::parallel_for(tbb::blocked_range<size_t>(0, calib.intrinsics.size()),
+      pyramid->resize(num_cams);
+      tbb::parallel_for(tbb::blocked_range<size_t>(0, num_cams),
                         [&](const tbb::blocked_range<size_t>& r) {
                           for (size_t i = r.begin(); i != r.end(); ++i) {
+                            if (!valid[i]) continue;
                             pyramid->at(i).setFromImage(
                                 *new_img_vec->img_data[i].img,
                                 config.optical_flow_levels);
                           }
                         });
+    };
+
+    if (t_ns < 0) {
+      t_ns = curr_t_ns;
+
+      transforms.reset(new OpticalFlowResult);
+      transforms->observations.resize(num_cams);
+      transforms->t_ns = t_ns;
+
+      cam_valid = valid;
+      build_pyramid();
 
       transforms->input_images = new_img_vec;
 
@@ -141,24 +156,17 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
       t_ns = curr_t_ns;
 
       old_pyramid = pyramid;
-
-      pyramid.reset(new std::vector<basalt::ManagedImagePyr<uint16_t>>);
-      pyramid->resize(calib.intrinsics.size());
-      tbb::parallel_for(tbb::blocked_range<size_t>(0, calib.intrinsics.size()),
-                        [&](const tbb::blocked_range<size_t>& r) {
-                          for (size_t i = r.begin(); i != r.end(); ++i) {
-                            pyramid->at(i).setFromImage(
-                                *new_img_vec->img_data[i].img,
-                                config.optical_flow_levels);
-                          }
-                        });
+      const std::vector<bool> old_cam_valid = cam_valid;
+      cam_valid = valid;
+      build_pyramid();
 
       OpticalFlowResult::Ptr new_transforms;
       new_transforms.reset(new OpticalFlowResult);
-      new_transforms->observations.resize(calib.intrinsics.size());
+      new_transforms->observations.resize(num_cams);
       new_transforms->t_ns = t_ns;
 
-      for (size_t i = 0; i < calib.intrinsics.size(); i++) {
+      for (size_t i = 0; i < num_cams; i++) {
+        if (!old_cam_valid[i] || !cam_valid[i]) continue;
         trackPoints(old_pyramid->at(i), pyramid->at(i),
                     transforms->observations[i],
                     new_transforms->observations[i]);
@@ -197,11 +205,8 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
       init_vec.push_back(kv.second);
     }
 
-    tbb::concurrent_unordered_map<
-        KeypointId, Eigen::AffineCompact2f, std::hash<KeypointId>,
-        std::equal_to<KeypointId>,
-        Eigen::aligned_allocator<
-            std::pair<const KeypointId, Eigen::AffineCompact2f>>>
+    tbb::concurrent_unordered_map<KeypointId, Eigen::AffineCompact2f,
+                                  std::hash<KeypointId>>
         result;
 
     auto compute_func = [&](const tbb::blocked_range<size_t>& range) {
@@ -309,15 +314,25 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
   }
 
   void addPoints() {
+    for (size_t c0 = 0; c0 < calib.intrinsics.size(); c0 += 2) {
+      addPoints(c0);
+    }
+  }
+
+  void addPoints(size_t c0) {
+    const size_t c1 = c0 + 1;
+    // no image of the first camera: no new points in this pair (the second
+    // camera only keeps its tracks)
+    if (!cam_valid.at(c0)) return;
     Eigen::aligned_vector<Eigen::Vector2d> pts0;
 
-    for (const auto& kv : transforms->observations.at(0)) {
+    for (const auto& kv : transforms->observations.at(c0)) {
       pts0.emplace_back(kv.second.translation().cast<double>());
     }
 
     KeypointsData kd;
 
-    detectKeypoints(pyramid->at(0).lvl(0), kd,
+    detectKeypoints(pyramid->at(c0).lvl(0), kd,
                     config.optical_flow_detection_grid_size, 1, pts0);
 
     Eigen::aligned_map<KeypointId, Eigen::AffineCompact2f> new_poses0,
@@ -328,33 +343,38 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
       transform.setIdentity();
       transform.translation() = kd.corners[i].cast<Scalar>();
 
-      transforms->observations.at(0)[last_keypoint_id] = transform;
+      transforms->observations.at(c0)[last_keypoint_id] = transform;
       new_poses0[last_keypoint_id] = transform;
 
       last_keypoint_id++;
     }
 
-    if (calib.intrinsics.size() > 1) {
-      trackPoints(pyramid->at(0), pyramid->at(1), new_poses0, new_poses1);
+    if (c1 < calib.intrinsics.size() && cam_valid.at(c1)) {
+      trackPoints(pyramid->at(c0), pyramid->at(c1), new_poses0, new_poses1);
 
       for (const auto& kv : new_poses1) {
-        transforms->observations.at(1).emplace(kv);
+        transforms->observations.at(c1).emplace(kv);
       }
     }
   }
 
   void filterPoints() {
-    if (calib.intrinsics.size() < 2) return;
+    for (size_t c0 = 0; c0 + 1 < calib.intrinsics.size(); c0 += 2) {
+      filterPoints(c0);
+    }
+  }
 
+  void filterPoints(size_t c0) {
+    const size_t c1 = c0 + 1;
     std::set<KeypointId> lm_to_remove;
 
     std::vector<KeypointId> kpid;
     Eigen::aligned_vector<Eigen::Vector2f> proj0, proj1;
 
-    for (const auto& kv : transforms->observations.at(1)) {
-      auto it = transforms->observations.at(0).find(kv.first);
+    for (const auto& kv : transforms->observations.at(c1)) {
+      auto it = transforms->observations.at(c0).find(kv.first);
 
-      if (it != transforms->observations.at(0).end()) {
+      if (it != transforms->observations.at(c0).end()) {
         proj0.emplace_back(it->second.translation());
         proj1.emplace_back(kv.second.translation());
         kpid.emplace_back(kv.first);
@@ -364,13 +384,13 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
     Eigen::aligned_vector<Eigen::Vector4f> p3d0, p3d1;
     std::vector<bool> p3d0_success, p3d1_success;
 
-    calib.intrinsics[0].unproject(proj0, p3d0, p3d0_success);
-    calib.intrinsics[1].unproject(proj1, p3d1, p3d1_success);
+    calib.intrinsics[c0].unproject(proj0, p3d0, p3d0_success);
+    calib.intrinsics[c1].unproject(proj1, p3d1, p3d1_success);
 
     for (size_t i = 0; i < p3d0_success.size(); i++) {
       if (p3d0_success[i] && p3d1_success[i]) {
         const double epipolar_error =
-            std::abs(p3d0[i].transpose() * E * p3d1[i]);
+            std::abs(p3d0[i].transpose() * E[c0 / 2] * p3d1[i]);
 
         if (epipolar_error > config.optical_flow_epipolar_error) {
           lm_to_remove.emplace(kpid[i]);
@@ -381,7 +401,7 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
     }
 
     for (int id : lm_to_remove) {
-      transforms->observations.at(1).erase(id);
+      transforms->observations.at(c1).erase(id);
     }
   }
 
@@ -400,7 +420,11 @@ class FrameToFrameOpticalFlow : public OpticalFlowBase {
   std::shared_ptr<std::vector<basalt::ManagedImagePyr<uint16_t>>> old_pyramid,
       pyramid;
 
-  Matrix4 E;
+  // essential matrix of each stereo pair
+  Eigen::aligned_vector<Matrix4> E;
+
+  // cameras with an image in the current frame
+  std::vector<bool> cam_valid;
 
   std::shared_ptr<std::thread> processing_thread;
 };

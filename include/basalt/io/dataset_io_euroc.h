@@ -91,11 +91,9 @@ class EurocVioDataset : public VioDataset {
   std::vector<ImageData> get_image_data(int64_t t_ns) {
     std::vector<ImageData> res(num_cams);
 
-    const std::vector<std::string> folder = {"/mav0/cam0/", "/mav0/cam1/"};
-
     for (size_t i = 0; i < num_cams; i++) {
-      std::string full_image_path =
-          path + folder[i] + "data/" + image_path[t_ns];
+      std::string full_image_path = path + "/mav0/cam" + std::to_string(i) +
+                                    "/data/" + image_path[t_ns];
 
       if (fs::exists(full_image_path)) {
         cv::Mat img = cv::imread(full_image_path, cv::IMREAD_UNCHANGED);
@@ -159,7 +157,12 @@ class EurocIO : public DatasetIoInterface {
 
     data.reset(new EurocVioDataset);
 
+    // cam0, cam1, ... cam<N-1> (at least 2): multi stereo rigs use one folder
+    // per camera, all with the image file names of cam0
     data->num_cams = 2;
+    while (fs::exists(path + "/mav0/cam" + std::to_string(data->num_cams) +
+                      "/data.csv"))
+      data->num_cams++;
     data->path = path;
 
     read_image_timestamps(path + "/mav0/cam0/");
@@ -176,13 +179,12 @@ class EurocIO : public DatasetIoInterface {
     }
 
     data->exposure_times.resize(data->num_cams);
-    if (fs::exists(path + "/mav0/cam0/exposure.csv")) {
-      std::cout << "Loading exposure times for cam0" << std::endl;
-      read_exposure(path + "/mav0/cam0/", data->exposure_times[0]);
-    }
-    if (fs::exists(path + "/mav0/cam1/exposure.csv")) {
-      std::cout << "Loading exposure times for cam1" << std::endl;
-      read_exposure(path + "/mav0/cam1/", data->exposure_times[1]);
+    for (size_t i = 0; i < data->num_cams; i++) {
+      const std::string cam = "/mav0/cam" + std::to_string(i) + "/";
+      if (fs::exists(path + cam + "exposure.csv")) {
+        std::cout << "Loading exposure times for cam" << i << std::endl;
+        read_exposure(path + cam, data->exposure_times[i]);
+      }
     }
   }
 

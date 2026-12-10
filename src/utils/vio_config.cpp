@@ -62,6 +62,8 @@ VioConfig::VioConfig() {
   vio_max_kfs = 7;
   vio_min_frames_after_kf = 5;
   vio_new_kf_keypoints_thresh = 0.7;
+  vio_new_kf_per_pair = false;
+  vio_new_kf_min_pair_points = 20;
 
   vio_debug = false;
   vio_extended_logging = false;
@@ -218,5 +220,15 @@ void serialize(Archive& ar, basalt::VioConfig& config) {
   ar(CEREAL_NVP(config.mapper_use_lm));
   ar(CEREAL_NVP(config.mapper_lm_lambda_min));
   ar(CEREAL_NVP(config.mapper_lm_lambda_max));
+
+  // optional keys (absent from older config files: the defaults are kept)
+  try {
+    ar(CEREAL_NVP(config.vio_new_kf_per_pair));
+  } catch (const cereal::Exception&) {
+  }
+  try {
+    ar(CEREAL_NVP(config.vio_new_kf_min_pair_points));
+  } catch (const cereal::Exception&) {
+  }
 }
 }  // namespace cereal

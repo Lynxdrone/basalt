@@ -53,6 +53,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #include <tbb/parallel_reduce.h>
 
 #include <chrono>
+#include <unordered_map>
 
 namespace basalt {
 
@@ -334,9 +335,14 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
   prev_opt_flow_res[opt_flow_meas->t_ns] = opt_flow_meas;
 
   // Make new residual for existing keypoints
+  // keypoints are detected in the first camera of each stereo pair
+  // (0, 2, ...): new landmarks are hosted there
   int connected0 = 0;
   std::map<int64_t, int> num_points_connected;
-  std::unordered_set<int> unconnected_obs0;
+  std::unordered_map<int, size_t> unconnected_obs0;  // kpt_id -> host cam
+  // per stereo pair (first camera): tracked landmarks, new points
+  const size_t num_pairs = (opt_flow_meas->observations.size() + 1) / 2;
+  std::vector<int> connected_pair(num_pairs, 0), unconnected_pair(num_pairs, 0);
   for (size_t i = 0; i < opt_flow_meas->observations.size(); i++) {
     TimeCamId tcid_target(opt_flow_meas->t_ns, i);
 
@@ -358,36 +364,61 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
         }
         num_points_connected[tcid_host.frame_id]++;
 
-        if (i == 0) connected0++;
+        if (i % 2 == 0) {
+          connected0++;
+          connected_pair[i / 2]++;
+        }
       } else {
-        if (i == 0) {
-          unconnected_obs0.emplace(kpt_id);
+        if (i % 2 == 0) {
+          unconnected_obs0.emplace(kpt_id, i);
+          unconnected_pair[i / 2]++;
         }
       }
     }
   }
 
-  if (Scalar(connected0) / (connected0 + unconnected_obs0.size()) <
-          Scalar(config.vio_new_kf_keypoints_thresh) &&
-      frames_after_kf > config.vio_min_frames_after_kf)
+  bool low_ratio = Scalar(connected0) / (connected0 + unconnected_obs0.size()) <
+                   Scalar(config.vio_new_kf_keypoints_thresh);
+  int low_pair = -1;
+  if (config.vio_new_kf_per_pair && !low_ratio) {
+    // a pair losing its tracks (e.g. a ZED facing a blank wall) is not
+    // hidden by the pairs that still track well
+    for (size_t p = 0; p < num_pairs; p++) {
+      const int total = connected_pair[p] + unconnected_pair[p];
+      if (total < config.vio_new_kf_min_pair_points) continue;
+      if (Scalar(connected_pair[p]) / total <
+          Scalar(config.vio_new_kf_keypoints_thresh)) {
+        low_ratio = true;
+        low_pair = int(p);
+        break;
+      }
+    }
+  }
+  if (low_ratio && frames_after_kf > config.vio_min_frames_after_kf)
     take_kf = true;
 
   if (config.vio_debug) {
     std::cout << "connected0 " << connected0 << " unconnected0 "
-              << unconnected_obs0.size() << std::endl;
+              << unconnected_obs0.size();
+    for (size_t p = 0; p < num_pairs; p++) {
+      std::cout << " pair" << p << " " << connected_pair[p] << "/"
+                << unconnected_pair[p];
+    }
+    if (low_pair >= 0) std::cout << " (kf for pair " << low_pair << ")";
+    std::cout << std::endl;
   }
 
   if (take_kf) {
     // Triangulate new points from one of the observations (with sufficient
-    // baseline) and make keyframe for camera 0
+    // baseline) and make keyframe for the first camera of each pair
     take_kf = false;
     frames_after_kf = 0;
     kf_ids.emplace(last_state_t_ns);
 
-    TimeCamId tcidl(opt_flow_meas->t_ns, 0);
-
     int num_points_added = 0;
-    for (int lm_id : unconnected_obs0) {
+    for (const auto& [lm_id, host_cam] : unconnected_obs0) {
+      TimeCamId tcidl(opt_flow_meas->t_ns, host_cam);
+
       // Find all observations
       std::map<TimeCamId, KeypointObservation<Scalar>> kp_obs;
 
@@ -416,10 +447,10 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
         if (valid_kp) break;
         TimeCamId tcido = kv_obs.first;
 
-        const Vec2 p0 = opt_flow_meas->observations.at(0)
+        const Vec2 p0 = opt_flow_meas->observations.at(host_cam)
                             .at(lm_id)
                             .translation()
-                            .cast<Scalar>();
+                            .template cast<Scalar>();
         const Vec2 p1 = prev_opt_flow_res[tcido.frame_id]
                             ->observations[tcido.cam_id]
                             .at(lm_id)
@@ -427,14 +458,14 @@ bool SqrtKeypointVioEstimator<Scalar_>::measure(
                             .template cast<Scalar>();
 
         Vec4 p0_3d, p1_3d;
-        bool valid1 = calib.intrinsics[0].unproject(p0, p0_3d);
+        bool valid1 = calib.intrinsics[host_cam].unproject(p0, p0_3d);
         bool valid2 = calib.intrinsics[tcido.cam_id].unproject(p1, p1_3d);
         if (!valid1 || !valid2) continue;
 
         SE3 T_i0_i1 = getPoseStateWithLin(tcidl.frame_id).getPose().inverse() *
                       getPoseStateWithLin(tcido.frame_id).getPose();
-        SE3 T_0_1 =
-            calib.T_i_c[0].inverse() * T_i0_i1 * calib.T_i_c[tcido.cam_id];
+        SE3 T_0_1 = calib.T_i_c[host_cam].inverse() * T_i0_i1 *
+                    calib.T_i_c[tcido.cam_id];
 
         if (T_0_1.translation().squaredNorm() < min_triang_distance2) continue;
 

@@ -61,6 +61,12 @@ struct VioConfig {
   int vio_max_kfs;
   int vio_min_frames_after_kf;
   float vio_new_kf_keypoints_thresh;
+  // multi stereo rigs: take a keyframe when the tracked ratio of any stereo
+  // pair (instead of the ratio summed over all pairs) is below
+  // vio_new_kf_keypoints_thresh. Pairs with fewer than
+  // vio_new_kf_min_pair_points points are not considered.
+  bool vio_new_kf_per_pair;
+  int vio_new_kf_min_pair_points;
   bool vio_debug;
   bool vio_extended_logging;
 
